@@ -8,7 +8,7 @@ def create_postgres(
     size: str,
     vpc_id: pulumi.Input[str],
     trusted_app_ids: list[str],
-) -> tuple[do.DatabaseCluster, do.DatabaseConnectionPool]:
+) -> do.DatabaseCluster:
     cluster = do.DatabaseCluster(
         "platform-postgres",
         name="platform-postgres",
@@ -36,14 +36,7 @@ def create_postgres(
         rules=firewall_rules,
     )
 
-    pool = do.DatabaseConnectionPool(
-        "platform-postgres-pool",
-        cluster_id=cluster.id,
-        name="platform-pool",
-        mode="transaction",
-        size=10,
-        db_name="defaultdb",
-        user="doadmin",
-    )
-
-    return cluster, pool
+    # No cluster-level connection pool: every app creates its own PgBouncer pool
+    # (DO pools are per-database), and a pool reserves backend connections
+    # whether or not anything uses it. The 1 GB node has about 22 to hand out.
+    return cluster

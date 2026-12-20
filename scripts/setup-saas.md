@@ -1,6 +1,6 @@
 # SaaS Service Setup Checklist
 
-This checklist covers one-time account-level setup for each SaaS service used across the platform. Per-app configuration (Clerk Applications, Flagsmith Projects, Sentry Projects, Honeycomb Datasets) is handled inside each app repo.
+This checklist covers one-time account-level setup for each SaaS service used across the platform. Experiment apps share one set of Clerk, Flagsmith, Sentry and Honeycomb credentials, created once here; a per-app set is optional and lives in the app's own Pulumi config.
 
 ---
 
@@ -57,63 +57,44 @@ See README → "Granting a new app-owner" for click-by-click setup.
 
 ---
 
-## Clerk
+## Shared defaults for experiment apps
 
-**Purpose:** Authentication and user management.
+Create each of these **once**. They are stored as config on this stack and
+exported as `default_*` outputs (README → "Shared SaaS defaults"); every
+experiment app uses them, so there is no per-app SaaS setup. An app that needs
+isolation later sets its own values in its own Pulumi config.
 
-**One-time setup:**
-- [ ] Create account at https://clerk.com
-- [ ] No top-level Pulumi resources needed here — Clerk is configured per-app
+Each vendor shows look-alike keys. The formats below are the reliable check.
 
-**Per-app (done in each app repo):**
-- Create a Clerk Application for each app (dev + prod environments)
-- Store `CLERK_SECRET_KEY` and `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` in app repo secrets
+### Clerk → `default_clerk_publishable_key`, `default_clerk_secret_key`
 
----
+- [ ] Create an application named `experiments`. Keep the **Development**
+      instance (a Production instance needs a custom domain).
+- [ ] Configure → Developers → API keys: copy the **Publishable key**
+      (`pk_test_…`) and the default **Secret key** (`sk_test_…`).
+- All experiment apps share this user pool.
 
-## Flagsmith
+### Flagsmith → `default_flagsmith_api_key`
 
-**Purpose:** Feature flags.
+- [ ] In the one project the free plan allows, **Production** environment →
+      SDK Keys → **Create Server-side Environment Key** named
+      `experiments-backend`. It starts with `ser.`; the client-side key at the
+      top of that tab is the wrong one.
+- [ ] Features → create `hello_banner` if it doesn't exist (the template's demo
+      flag). Prefix later flags with the app name.
 
-**One-time setup:**
-- [ ] Create account at https://flagsmith.com (free tier available)
-- [ ] No top-level Pulumi resources needed — Flagsmith is configured per-app
+### Sentry → `default_sentry_dsn`
 
-**Per-app (done in each app repo):**
-- Create a Flagsmith Project for each app
-- Store `FLAGSMITH_ENVIRONMENT_KEY` in app repo secrets
+- [ ] Create a **FastAPI** project named `experiments`; copy its **DSN** (a
+      full URL containing `@`).
+- Apps tag every event with `app:<app-name>`; filter on that tag.
 
----
+### Honeycomb → `default_honeycomb_api_key`
 
-## Honeycomb
-
-**Purpose:** Observability and distributed tracing.
-
-**One-time setup:**
-- [ ] Create account at https://honeycomb.io (free tier available)
-- [ ] Generate an API key for your team: Team Settings → API Keys
-
-**Where to store:**
-| Secret | Location |
-|---|---|
-| `HONEYCOMB_API_KEY` | GitHub Actions Secret (each app repo) |
-
-**Per-app (done in each app repo):**
-- Create a Honeycomb Dataset per app (or use auto-creation)
-
----
-
-## Sentry
-
-**Purpose:** Error tracking and performance monitoring.
-
-**One-time setup:**
-- [ ] Create account at https://sentry.io (free tier available)
-- [ ] Create a Sentry Organization
-
-**Per-app (done in each app repo):**
-- Create a Sentry Project for each app
-- Store `SENTRY_DSN` and `SENTRY_AUTH_TOKEN` in app repo secrets
+- [ ] Environment `prod` → API Keys → **Ingest** → Create, named `experiments`,
+      with "can create datasets" on. Copy the **64-character** `hcaik_…` value
+      from the creation dialog (the 32-character Key ID is not the key).
+- Each app reports under its own `service.name`, so it gets its own dataset.
 
 ---
 

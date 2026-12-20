@@ -71,6 +71,36 @@ See [`scripts/setup-saas.md`](scripts/setup-saas.md) for one-time account setup 
 
 ---
 
+## Shared SaaS defaults
+
+Experiment apps share one Clerk Development application, one Sentry project,
+one Honeycomb ingest key and one Flagsmith server-side key, so starting an app
+needs no vendor UI. Create them once by following
+[`scripts/setup-saas.md`](scripts/setup-saas.md#shared-defaults-for-experiment-apps),
+then store them on this stack (copy each value, then run its line):
+
+```bash
+pbpaste | pulumi config set --stack prod default_clerk_publishable_key          # pk_test_…
+pbpaste | pulumi config set --stack prod --secret default_clerk_secret_key      # sk_test_…
+pbpaste | pulumi config set --stack prod --secret default_flagsmith_api_key     # ser.…
+pbpaste | pulumi config set --stack prod --secret default_sentry_dsn            # https://…@…sentry.io/…
+pbpaste | pulumi config set --stack prod --secret default_honeycomb_api_key     # hcaik_…, 64 chars
+```
+
+Commit `Pulumi.prod.yaml` (values are encrypted) and merge; CI's `pulumi up`
+publishes them as the `default_*` outputs. Apps scaffolded from
+`platform-app-template` fall back to these and can override any of them with
+their own Pulumi config when they outgrow the shared set. Rotating a shared key
+means updating it here and then running `pulumi up` in each app that uses it.
+
+## Capacity
+
+The `db-s-1vcpu-1gb` Postgres node hands out about 22 pooled connections. Each
+app's pool reserves 3, so roughly **7 apps** fit. Tear experiments down when
+they're done, or resize the node (`postgres_size`) before going past that.
+
+---
+
 ## Adding a New Environment / Stack
 
 ```bash
@@ -246,8 +276,6 @@ do_region = platform.get_output("do_region")
 | `postgres_host_public` | Public hostname — **use this from App Platform apps** |
 | `postgres_port` | Port (usually 25060) |
 | `postgres_admin_user` | Admin username |
-| `postgres_connection_pool_host` | PgBouncer private hostname — **VPC only** |
-| `postgres_connection_pool_host_public` | PgBouncer public hostname — **use this from App Platform apps** |
 | `redis_host` | Valkey private hostname — **VPC only** |
 | `redis_host_public` | Valkey public hostname — **use this from App Platform apps** |
 | `redis_port` | Valkey port |
@@ -257,6 +285,19 @@ do_region = platform.get_output("do_region")
 | `vpc_id` | VPC ID for app resource placement |
 | `do_region` | DigitalOcean region (`nyc3`) |
 | `dns_zone` | Root domain (null — not yet configured) |
+| `default_clerk_publishable_key` | Shared `experiments` Clerk Development app, publishable key |
+| `default_clerk_secret_key` | Same Clerk app, secret key **(secret, shared)** |
+| `default_flagsmith_api_key` | Shared Flagsmith server-side environment key **(secret, shared)** |
+| `default_sentry_dsn` | Shared `experiments` Sentry project DSN **(secret, shared)** |
+| `default_honeycomb_api_key` | Shared Honeycomb ingest key **(secret, shared)** |
+
+> **`default_*` outputs** exist only once their config is set (see
+> [Shared SaaS defaults](#shared-saas-defaults)). Apps use them unless they set
+> their own value, so a new app needs no SaaS setup.
+
+> **No cluster-level connection pool.** Each app creates its own PgBouncer pool
+> (DO pools are per-database). The `postgres_connection_pool_host*` outputs were
+> removed along with the unused `platform-pool`.
 
 > **`postgres_admin_password` is intentionally not exported.** App-owners have Read on this stack via StackReference; no admin secret may be exported. The admin onboarding script reads `doadmin` credentials directly from the DO API in `onboard-app.sh`.
 
