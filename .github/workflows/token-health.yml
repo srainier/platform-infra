@@ -1,0 +1,50 @@
+name: Token health
+
+# Checks every credential the platform workflows depend on, so an expired token
+# shows up as a failed scheduled run (GitHub emails you) rather than as a
+# failed deploy the next time you want an app.
+
+on:
+  schedule:
+    - cron: "23 15 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    env:
+      PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
+      APP_PULUMI_ACCESS_TOKEN: ${{ secrets.APP_PULUMI_ACCESS_TOKEN }}
+      DIGITALOCEAN_TOKEN: ${{ secrets.DIGITALOCEAN_TOKEN }}
+      DO_APP_DEPLOYER_TOKEN: ${{ secrets.DO_APP_DEPLOYER_TOKEN }}
+      REPO_ADMIN_TOKEN: ${{ secrets.REPO_ADMIN_TOKEN }}
+    steps:
+      - name: Check tokens
+        run: |
+          failed=0
+          check() {  # check <label> <token var> <url> [auth scheme]
+            local label="$1" var="$2" url="$3" scheme="${4:-Bearer}" code
+            if [[ -z "${!var}" ]]; then
+              echo "MISSING  ${label} (secret ${var} is not set)"; failed=1; return
+            fi
+            code="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: ${scheme} ${!var}" "${url}")"
+            if [[ "${code}" == "200" ]]; then
+              echo "ok       ${label}"
+            else
+              echo "FAIL     ${label} (HTTP ${code})"; failed=1
+            fi
+          }
+          check "DigitalOcean admin"        DIGITALOCEAN_TOKEN    "https://api.digitalocean.com/v2/databases?per_page=1"
+          check "DigitalOcean app-deployer" DO_APP_DEPLOYER_TOKEN "https://api.digitalocean.com/v2/apps?per_page=1"
+          check "Pulumi (platform)"         PULUMI_ACCESS_TOKEN   "https://api.pulumi.com/api/user" token
+          check "GitHub repo admin"         REPO_ADMIN_TOKEN      "https://api.github.com/user"
+          if [[ -n "${APP_PULUMI_ACCESS_TOKEN}" ]]; then
+            check "Pulumi (apps)" APP_PULUMI_ACCESS_TOKEN "https://api.pulumi.com/api/user" token
+          fi
+          if [[ "${failed}" == "1" ]]; then
+            echo "::error::One or more platform tokens are missing or rejected. Rotate them (README, 'Secrets for the app workflows')."
+            exit 1
+          fi

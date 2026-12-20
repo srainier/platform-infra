@@ -1,0 +1,127 @@
+name: Destroy app
+
+# Tears an app down: destroys its stack (app, database, user, pool) with the
+# admin token, removes it from the shared clusters' trusted sources, and
+# optionally deletes its GitHub repo. Safe to re-run after a partial failure.
+#
+#   gh workflow run destroy-app.yml -f name=my-experiment -f confirm=my-experiment
+
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: App slug to destroy
+        required: true
+        type: string
+      confirm:
+        description: Type the app slug again to confirm
+        required: true
+        type: string
+      delete_repo:
+        description: Also delete the GitHub repo (cannot be undone)
+        type: boolean
+        default: false
+      app_id:
+        description: App Platform UUID (only needed if the stack is already gone)
+        required: false
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      name:
+        required: true
+        type: string
+      confirm:
+        required: true
+        type: string
+      delete_repo:
+        type: boolean
+        default: false
+      app_id:
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write # the offboard job commits trusted_app_ids to main
+
+env:
+  OWNER: ${{ github.repository_owner }}
+  PULUMI_ORG: ${{ vars.PULUMI_ORG || github.repository_owner }}
+  APP_NAME: ${{ inputs.name }}
+
+jobs:
+  destroy:
+    name: Destroy the app stack
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: new-app-${{ inputs.name }}
+      cancel-in-progress: false
+    outputs:
+      app_id: ${{ steps.destroy.outputs.app_id }}
+    env:
+      GH_TOKEN: ${{ secrets.REPO_ADMIN_TOKEN }}
+      PULUMI_ACCESS_TOKEN: ${{ secrets.APP_PULUMI_ACCESS_TOKEN || secrets.PULUMI_ACCESS_TOKEN }}
+      # Admin token: the app-deployer token has no database:delete scope.
+      DIGITALOCEAN_TOKEN: ${{ secrets.DIGITALOCEAN_TOKEN }}
+    steps:
+      - name: Confirm
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          if [[ ! "${APP_NAME}" =~ ^[a-z][a-z0-9-]*[a-z0-9]$ ]]; then
+            echo "::error::'${APP_NAME}' is not a valid app name."; exit 1
+          fi
+          case "${APP_NAME}" in platform-infra|platform-app-template)
+            echo "::error::'${APP_NAME}' is not an app."; exit 1 ;;
+          esac
+          if [[ "${CONFIRM}" != "${APP_NAME}" ]]; then
+            echo "::error::confirm ('${CONFIRM}') does not match name ('${APP_NAME}')."; exit 1
+          fi
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Install Pulumi CLI
+        uses: pulumi/actions@v5
+
+      - name: Destroy
+        id: destroy
+        env:
+          GIVEN_APP_ID: ${{ inputs.app_id }}
+        run: |
+          stack="${PULUMI_ORG}/${APP_NAME}/prod"
+          gh auth setup-git
+          git clone -q "https://github.com/${OWNER}/${APP_NAME}.git" app
+          test -f app/.copier-answers.yml || { echo "::error::${OWNER}/${APP_NAME} is not a template app."; exit 1; }
+          cd app/infra
+          if pulumi stack select "${stack}" 2>/dev/null; then
+            app_id="$(pulumi stack output app_id --stack "${stack}" 2>/dev/null || true)"
+            uv sync
+            pulumi destroy --yes --stack "${stack}"
+            pulumi stack rm "${stack}" --yes
+          else
+            echo "Stack ${stack} not found; assuming it was already destroyed."
+            app_id=""
+          fi
+          echo "app_id=${app_id:-${GIVEN_APP_ID}}" >> "${GITHUB_OUTPUT}"
+
+  offboard:
+    name: Remove from shared clusters
+    needs: destroy
+    if: needs.destroy.outputs.app_id != ''
+    uses: ./.github/workflows/offboard-app.yml
+    with:
+      app_id: ${{ needs.destroy.outputs.app_id }}
+    secrets: inherit
+
+  delete-repo:
+    name: Delete the GitHub repo
+    needs: [destroy, offboard]
+    # Runs when offboard succeeded or was skipped, never after a failure.
+    if: ${{ always() && inputs.delete_repo && needs.destroy.result == 'success' && (needs.offboard.result == 'success' || needs.offboard.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ secrets.REPO_ADMIN_TOKEN }}
+    steps:
+      - run: gh repo delete "${OWNER}/${APP_NAME}" --yes

@@ -5,7 +5,12 @@
 # (the App Platform app and the <app>_user DB user must already exist).
 #
 # Usage:
-#   DIGITALOCEAN_TOKEN=<admin write token> ./scripts/onboard-app.sh <app-name> [app-uuid]
+#   DIGITALOCEAN_TOKEN=<admin write token> ./scripts/onboard-app.sh [--ci] <app-name> [app-uuid]
+#
+# Normally this runs in CI: the "Onboard app" workflow calls it with --ci. In
+# that mode a trusted_app_ids change is committed and pushed to main BEFORE it
+# is applied, so main never lags production. Without --ci (a laptop run) the
+# change is applied first and the script prints what to commit afterwards.
 #
 # If <app-uuid> is given (or APP_ID is set in the environment) it is used
 # directly instead of resolving by name — useful when names are ambiguous.
@@ -23,7 +28,12 @@
 # stays in sync (see "Onboarding a new app" in README.md).
 set -euo pipefail
 
-APP_NAME="${1:?usage: onboard-app.sh <app-name> [app-uuid]}"
+CI_MODE=0
+if [[ "${1:-}" == "--ci" ]]; then
+  CI_MODE=1
+  shift
+fi
+APP_NAME="${1:?usage: onboard-app.sh [--ci] <app-name> [app-uuid]}"
 APP_ID="${2:-${APP_ID:-}}"
 : "${DIGITALOCEAN_TOKEN:?set DIGITALOCEAN_TOKEN (admin, write scope)}"
 
@@ -98,6 +108,12 @@ if [[ "${PRESENT}" == "1" ]]; then
 else
   pulumi config set --path "trusted_app_ids[${NEXT_INDEX}]" "${APP_ID}" --stack prod
   CONFIG_CHANGED=1
+  if [[ "${CI_MODE}" == "1" ]]; then
+    echo "==> Committing the change to main before applying it…"
+    git add Pulumi.prod.yaml
+    git commit -m "chore: trust ${APP_NAME} (${APP_ID}) on shared clusters"
+    git push origin HEAD:main
+  fi
 fi
 echo "==> pulumi up (reconciling firewalls)…"
 pulumi up --yes --stack prod
@@ -180,7 +196,7 @@ PGPASSWORD="${PW}" psql \
   -c "GRANT USAGE, CREATE ON SCHEMA public TO ${DB_USER};"
 
 echo "==> Done. '${APP_NAME}' is a trusted source and ${DB_USER} can create tables."
-if [[ "${CONFIG_CHANGED}" == "1" ]]; then
+if [[ "${CONFIG_CHANGED}" == "1" && "${CI_MODE}" != "1" ]]; then
   echo
   echo "    IMPORTANT: this run edited Pulumi.prod.yaml and applied it directly."
   echo "    Commit and merge that change NOW so 'main' matches production and the"
@@ -198,4 +214,3 @@ if [[ "${CONFIG_CHANGED}" == "1" ]]; then
   echo "    If direct pushes to main are allowed in this repo, a direct git push is"
   echo "    also fine; the required outcome is that origin/main contains the new ID."
 fi
-echo "    Trigger a redeploy if the first deploy failed before onboarding."

@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# One command from nothing to a live app. Dispatches the "New app" workflow in
+# platform-infra, follows it, and prints the repo and app URLs.
+#
+#   scripts/new-app <slug> ["Display Name"] [--no-frontend] [--ios]
+#
+# Needs only the GitHub CLI, logged in as someone who can run workflows here.
+# Every secret stays in GitHub Actions.
+set -euo pipefail
+
+REPO="${PLATFORM_INFRA_REPO:-srainier/platform-infra}"
+OWNER="${REPO%%/*}"
+
+NAME="" DISPLAY="" FRONTEND=true IOS=false
+for arg in "$@"; do
+  case "${arg}" in
+    --no-frontend) FRONTEND=false ;;
+    --ios) IOS=true ;;
+    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+    -*) echo "unknown option: ${arg}" >&2; exit 2 ;;
+    *) if [[ -z "${NAME}" ]]; then NAME="${arg}"; else DISPLAY="${arg}"; fi ;;
+  esac
+done
+[[ -n "${NAME}" ]] || { sed -n '2,9p' "$0"; exit 2; }
+
+before="$(gh run list -R "${REPO}" --workflow new-app.yml -L 1 --json databaseId --jq '.[0].databaseId // 0')"
+gh workflow run new-app.yml -R "${REPO}" \
+  -f "name=${NAME}" -f "display_name=${DISPLAY}" -f "frontend=${FRONTEND}" -f "ios=${IOS}"
+
+echo "Waiting for the run to start…"
+run=""
+for _ in $(seq 1 30); do
+  run="$(gh run list -R "${REPO}" --workflow new-app.yml -L 1 --json databaseId --jq '.[0].databaseId // 0')"
+  [[ "${run}" != "${before}" && "${run}" != "0" ]] && break
+  run=""
+  sleep 2
+done
+[[ -n "${run}" ]] || { echo "Couldn't find the run; check https://github.com/${REPO}/actions" >&2; exit 1; }
+
+gh run watch "${run}" -R "${REPO}" --exit-status || {
+  echo "The run failed: https://github.com/${REPO}/actions/runs/${run}" >&2
+  echo "Fix the cause and run this command again; it resumes where it stopped." >&2
+  exit 1
+}
+
+echo ""
+echo "Repo: https://github.com/${OWNER}/${NAME}"
+echo "App:  $(gh repo view "${OWNER}/${NAME}" --json homepageUrl --jq .homepageUrl)"

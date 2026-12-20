@@ -1,0 +1,250 @@
+name: New app
+
+# One command from nothing to a live app:
+#
+#   gh workflow run new-app.yml -f name=my-experiment -f display_name="My Experiment"
+#   (or: scripts/new-app my-experiment "My Experiment")
+#
+# Scaffolds from platform-app-template, creates the private repo, deploys the
+# app stack, onboards it to the shared clusters and verifies it. Every step
+# checks what already exists, so re-running after a failure resumes.
+#
+# Secrets this repo needs (README → "Secrets for the app workflows"):
+#   PULUMI_ACCESS_TOKEN, DIGITALOCEAN_TOKEN   admin; already used by pulumi-up
+#   DO_APP_DEPLOYER_TOKEN                      scoped token the app deploys with
+#   REPO_ADMIN_TOKEN                           GitHub token that can create repos
+#   APP_PULUMI_ACCESS_TOKEN                    optional; else PULUMI_ACCESS_TOKEN
+
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: App slug (lowercase letters, digits, hyphens), e.g. my-experiment
+        required: true
+        type: string
+      display_name:
+        description: Human-readable name (defaults to the slug)
+        required: false
+        type: string
+        default: ""
+      frontend:
+        description: Include the Next.js frontend
+        type: boolean
+        default: true
+      ios:
+        description: Include the SwiftUI placeholder
+        type: boolean
+        default: false
+      template_ref:
+        description: Template tag or branch (empty = latest tag, else main)
+        required: false
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      name:
+        required: true
+        type: string
+      display_name:
+        required: false
+        type: string
+        default: ""
+      frontend:
+        type: boolean
+        default: true
+      ios:
+        type: boolean
+        default: false
+      template_ref:
+        required: false
+        type: string
+        default: ""
+    outputs:
+      app_id:
+        value: ${{ jobs.create.outputs.app_id }}
+      app_url:
+        value: ${{ jobs.create.outputs.app_url }}
+
+permissions:
+  contents: write # the onboard job commits trusted_app_ids to main
+
+env:
+  OWNER: ${{ github.repository_owner }}
+  PULUMI_ORG: ${{ vars.PULUMI_ORG || github.repository_owner }}
+  APP_NAME: ${{ inputs.name }}
+
+jobs:
+  create:
+    name: Scaffold and deploy
+    runs-on: ubuntu-24.04
+    # Two runs for the same app would race on the repo and the stack.
+    concurrency:
+      group: new-app-${{ inputs.name }}
+      cancel-in-progress: false
+    outputs:
+      app_id: ${{ steps.deploy.outputs.app_id }}
+      app_url: ${{ steps.deploy.outputs.app_url }}
+    env:
+      GH_TOKEN: ${{ secrets.REPO_ADMIN_TOKEN }}
+      PULUMI_ACCESS_TOKEN: ${{ secrets.APP_PULUMI_ACCESS_TOKEN || secrets.PULUMI_ACCESS_TOKEN }}
+      DO_APP_DEPLOYER_TOKEN: ${{ secrets.DO_APP_DEPLOYER_TOKEN }}
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          # Same rule as onboard-app.sh; 30 keeps derived DB names within limits.
+          if [[ ! "${APP_NAME}" =~ ^[a-z][a-z0-9-]*[a-z0-9]$ || ${#APP_NAME} -gt 30 ]]; then
+            echo "::error::'${APP_NAME}' is not a valid app name (lowercase letters, digits, hyphens; max 30)."
+            exit 1
+          fi
+          case "${APP_NAME}" in platform-infra|platform-app-template)
+            echo "::error::'${APP_NAME}' is reserved."; exit 1 ;;
+          esac
+          missing=0
+          for v in GH_TOKEN PULUMI_ACCESS_TOKEN DO_APP_DEPLOYER_TOKEN; do
+            if [[ -z "${!v}" ]]; then
+              echo "::error::Missing secret for ${v} (see README, 'Secrets for the app workflows')."
+              missing=1
+            fi
+          done
+          exit "${missing}"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Install Pulumi CLI
+        uses: pulumi/actions@v5
+
+      - name: Check the platform publishes SaaS defaults
+        env:
+          FRONTEND: ${{ inputs.frontend }}
+        run: |
+          pulumi stack output --json --stack "${PULUMI_ORG}/platform-infra/prod" | python3 -c '
+          import json, os, sys
+          out = json.load(sys.stdin)
+          keys = ["clerk_secret_key", "flagsmith_api_key", "sentry_dsn", "honeycomb_api_key"]
+          if os.environ["FRONTEND"] == "true":
+              keys.append("clerk_publishable_key")
+          missing = [k for k in keys if f"default_{k}" not in out]
+          if missing:
+              print("::error::platform-infra publishes no default for: " + ", ".join(missing)
+                    + " (README, Shared SaaS defaults)")
+              sys.exit(1)'
+
+      - name: Scaffold (or resume) and create the repo
+        env:
+          DISPLAY_NAME: ${{ inputs.display_name || inputs.name }}
+          FRONTEND: ${{ inputs.frontend }}
+          IOS: ${{ inputs.ios }}
+          TEMPLATE_REF: ${{ inputs.template_ref }}
+        run: |
+          gh auth setup-git
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if out="$(gh api "repos/${OWNER}/${APP_NAME}" --jq .full_name 2>&1)"; then
+            echo "Repo ${out} already exists; resuming."
+            git clone -q "https://github.com/${OWNER}/${APP_NAME}.git" app
+            if [[ ! -f app/.copier-answers.yml ]]; then
+              echo "::error::${OWNER}/${APP_NAME} exists but wasn't scaffolded from the template. Pick another name."
+              exit 1
+            fi
+          elif grep -q "404" <<<"${out}"; then
+            uv tool install copier
+            copier copy --trust --defaults ${TEMPLATE_REF:+--vcs-ref "${TEMPLATE_REF}"} \
+              "gh:${OWNER}/platform-app-template" app \
+              -d "app_name=${APP_NAME}" -d "app_display_name=${DISPLAY_NAME}" \
+              -d "include_frontend=${FRONTEND}" -d "include_ios=${IOS}" \
+              -d "github_handle=${OWNER}" -d "pulumi_org=${PULUMI_ORG}"
+            cd app
+            git init -q -b main
+            git add .
+            git commit -qm "chore: scaffold from platform-app-template"
+            # This push starts the new repo's Deploy workflow, which skips with a
+            # warning because its secrets don't exist yet. That is intended: the
+            # first deploy happens in the next step, and the secrets are set
+            # after it so the two can't race on the stack.
+            gh repo create "${OWNER}/${APP_NAME}" --private --source=. --push
+          else
+            echo "::error::Could not check whether ${OWNER}/${APP_NAME} exists: ${out}"
+            exit 1
+          fi
+
+      - name: Deploy the app stack
+        id: deploy
+        working-directory: app/infra
+        env:
+          DIGITALOCEAN_TOKEN: ${{ secrets.DO_APP_DEPLOYER_TOKEN }}
+        run: |
+          uv sync
+          pulumi stack select --create "${PULUMI_ORG}/${APP_NAME}/prod"
+          pulumi up --yes --stack "${PULUMI_ORG}/${APP_NAME}/prod"
+          echo "app_id=$(pulumi stack output app_id --stack "${PULUMI_ORG}/${APP_NAME}/prod")" >> "${GITHUB_OUTPUT}"
+          echo "app_url=$(pulumi stack output app_url --stack "${PULUMI_ORG}/${APP_NAME}/prod")" >> "${GITHUB_OUTPUT}"
+
+      - name: Give the new repo its deploy secrets
+        run: |
+          printf '%s' "${PULUMI_ACCESS_TOKEN}" | gh secret set PULUMI_ACCESS_TOKEN --repo "${OWNER}/${APP_NAME}"
+          printf '%s' "${DO_APP_DEPLOYER_TOKEN}" | gh secret set DIGITALOCEAN_TOKEN --repo "${OWNER}/${APP_NAME}"
+
+  onboard:
+    name: Onboard to shared clusters
+    needs: create
+    uses: ./.github/workflows/onboard-app.yml
+    with:
+      name: ${{ inputs.name }}
+      app_id: ${{ needs.create.outputs.app_id }}
+    secrets: inherit
+
+  verify:
+    name: Verify live
+    needs: [create, onboard]
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ secrets.REPO_ADMIN_TOKEN }}
+      PULUMI_ACCESS_TOKEN: ${{ secrets.APP_PULUMI_ACCESS_TOKEN || secrets.PULUMI_ACCESS_TOKEN }}
+      DIGITALOCEAN_TOKEN: ${{ secrets.DO_APP_DEPLOYER_TOKEN }}
+      APP_ID: ${{ needs.create.outputs.app_id }}
+    steps:
+      - name: Install Pulumi CLI
+        uses: pulumi/actions@v5
+
+      - name: Check out the new app
+        run: |
+          gh auth setup-git
+          git clone -q "https://github.com/${OWNER}/${APP_NAME}.git" app
+
+      - name: Wait for the app to pass verify-live
+        working-directory: app
+        run: |
+          # The app retries the database on its own after onboarding; firewall
+          # propagation has taken up to a few minutes.
+          for i in $(seq 1 20); do
+            if bash scripts/verify-live.sh; then
+              exit 0
+            fi
+            echo "--- not ready yet (attempt ${i}/20); retrying in 30s ---"
+            sleep 30
+          done
+          echo "::error::The app did not pass verify-live within 10 minutes."
+          exit 1
+
+      - name: Summary
+        if: always()
+        run: |
+          url="$(curl -fsS -H "Authorization: Bearer ${DIGITALOCEAN_TOKEN}" \
+            "https://api.digitalocean.com/v2/apps/${APP_ID}" |
+            python3 -c 'import json,sys; print(json.load(sys.stdin)["app"].get("live_url") or "")' || true)"
+          # The repo's homepage is how scripts/new-app finds the URL afterwards.
+          if [[ -n "${url}" ]]; then
+            gh repo edit "${OWNER}/${APP_NAME}" --homepage "${url}" || true
+          fi
+          {
+            echo "## ${APP_NAME}"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Repo | https://github.com/${OWNER}/${APP_NAME} |"
+            echo "| App | ${url:-not live yet} |"
+            echo "| App Platform ID | \`${APP_ID}\` |"
+            echo "| Pulumi stack | \`${PULUMI_ORG}/${APP_NAME}/prod\` |"
+          } >> "${GITHUB_STEP_SUMMARY}"
