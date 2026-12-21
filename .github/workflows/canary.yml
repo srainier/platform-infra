@@ -1,0 +1,36 @@
+name: Canary
+
+# End-to-end test of the platform: create a throwaway app, verify it, destroy
+# it. Manual for now. Once it has passed a few times, add a weekly schedule so
+# a broken token or template is found before you next want an app:
+#
+#   on:
+#     schedule:
+#       - cron: "17 14 * * 2"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  create:
+    uses: ./.github/workflows/new-app.yml
+    with:
+      name: canary-${{ github.run_number }}
+      display_name: Canary ${{ github.run_number }}
+      frontend: true
+    secrets: inherit
+
+  destroy:
+    needs: create
+    # Clean up even when creation or verification failed part-way.
+    if: always()
+    uses: ./.github/workflows/destroy-app.yml
+    with:
+      name: canary-${{ github.run_number }}
+      confirm: canary-${{ github.run_number }}
+      delete_repo: true
+      app_id: ${{ needs.create.outputs.app_id }}
+    secrets: inherit

@@ -7,7 +7,6 @@ def export_all(
     region: str,
     vpc: do.Vpc,
     postgres_cluster: do.DatabaseCluster,
-    postgres_pool: do.DatabaseConnectionPool,
     valkey_cluster: do.DatabaseCluster,
     dns_zone: pulumi.Output[str] | None,
 ) -> None:
@@ -20,8 +19,6 @@ def export_all(
     pulumi.export("postgres_host_public", postgres_cluster.host)
     pulumi.export("postgres_port", postgres_cluster.port)
     pulumi.export("postgres_admin_user", postgres_cluster.user)
-    pulumi.export("postgres_connection_pool_host", postgres_pool.private_host)
-    pulumi.export("postgres_connection_pool_host_public", postgres_pool.host)
     # NOTE: postgres_admin_password is deliberately NOT exported. App-owners have
     # Read on this stack for StackReference; no secret may be exported. The admin
     # onboarding script reads doadmin creds directly from the DO API.

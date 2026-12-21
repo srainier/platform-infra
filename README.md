@@ -71,6 +71,36 @@ See [`scripts/setup-saas.md`](scripts/setup-saas.md) for one-time account setup 
 
 ---
 
+## Shared SaaS defaults
+
+Experiment apps share one Clerk Development application, one Sentry project,
+one Honeycomb ingest key and one Flagsmith server-side key, so starting an app
+needs no vendor UI. Create them once by following
+[`scripts/setup-saas.md`](scripts/setup-saas.md#shared-defaults-for-experiment-apps),
+then store them on this stack (copy each value, then run its line):
+
+```bash
+pbpaste | pulumi config set --stack prod default_clerk_publishable_key          # pk_test_…
+pbpaste | pulumi config set --stack prod --secret default_clerk_secret_key      # sk_test_…
+pbpaste | pulumi config set --stack prod --secret default_flagsmith_api_key     # ser.…
+pbpaste | pulumi config set --stack prod --secret default_sentry_dsn            # https://…@…sentry.io/…
+pbpaste | pulumi config set --stack prod --secret default_honeycomb_api_key     # hcaik_…, 64 chars
+```
+
+Commit `Pulumi.prod.yaml` (values are encrypted) and merge; CI's `pulumi up`
+publishes them as the `default_*` outputs. Apps scaffolded from
+`platform-app-template` fall back to these and can override any of them with
+their own Pulumi config when they outgrow the shared set. Rotating a shared key
+means updating it here and then running `pulumi up` in each app that uses it.
+
+## Capacity
+
+The `db-s-1vcpu-1gb` Postgres node hands out about 22 pooled connections. Each
+app's pool reserves 3, so roughly **7 apps** fit. Tear experiments down when
+they're done, or resize the node (`postgres_size`) before going past that.
+
+---
+
 ## Adding a New Environment / Stack
 
 ```bash
@@ -81,64 +111,121 @@ pulumi up --stack <env-name>
 
 ---
 
-## Onboarding a new app (admin)
+## New app in one command
 
-App Platform apps are not VPC members, so each app must be registered as a
-trusted source on the shared clusters, and its DB user must be granted schema
-privileges (PG15+). App-owners cannot do this (by design). Run this once per
-app, **after** the app-owner's first `pulumi up`:
+```bash
+scripts/new-app my-experiment "My Experiment"        # add --no-frontend for API only
+# the same thing without the wrapper:
+gh workflow run new-app.yml -f name=my-experiment -f display_name="My Experiment"
+```
+
+The [`New app`](.github/workflows/new-app.yml) workflow scaffolds from
+`platform-app-template`, creates the private repo, deploys the app's stack,
+onboards it to the shared clusters, waits until it passes `verify-live.sh`, and
+reports the repo and app URLs in the run summary. It needs nothing on your
+machine but `gh`: every credential is an Actions secret in this repo (below).
+An agent with permission to dispatch workflows here can run it too.
+
+Every step checks what already exists, so if a run fails, fix the cause and run
+the same command again; it resumes.
+
+> **Status:** written and linted, with the scripts tested against a local
+> Pulumi backend, but not yet run against DigitalOcean. Expect to fix something
+> on the first live run; use the `Canary` workflow for that.
+
+### Secrets for the app workflows
+
+Set these once in this repo (Settings → Secrets and variables → Actions). The
+weekly [`Token health`](.github/workflows/token-health.yml) run fails, and
+GitHub emails you, when any of them stops working.
+
+| Secret | What it is | Used for |
+|---|---|---|
+| `PULUMI_ACCESS_TOKEN` | Pulumi Cloud token | this stack; app stacks too unless `APP_PULUMI_ACCESS_TOKEN` is set |
+| `DIGITALOCEAN_TOKEN` | DigitalOcean **admin** token | this stack, onboarding, teardown |
+| `DO_APP_DEPLOYER_TOKEN` | DigitalOcean custom-scoped token: `app` create/read/update/delete, `database` create/read | deploying apps; copied into each new repo as its `DIGITALOCEAN_TOKEN` |
+| `REPO_ADMIN_TOKEN` | GitHub fine-grained token, **All repositories**, with Administration, Contents, Secrets and Workflows read/write | creating app repos and setting their secrets |
+| `APP_PULUMI_ACCESS_TOKEN` | optional separate Pulumi token for apps | copied into each new repo as its `PULUMI_ACCESS_TOKEN` |
+
+Also needed once:
+
+- The DigitalOcean GitHub app set to **All repositories** (GitHub → Settings →
+  Applications → DigitalOcean → Configure), so App Platform can build a repo
+  the moment it exists.
+- The [shared SaaS defaults](#shared-saas-defaults).
+- `main` must accept pushes from GitHub Actions: onboarding commits the
+  `trusted_app_ids` change to `main` before applying it. If you protect `main`,
+  let the Actions bot bypass the rule.
+
+If your Pulumi org isn't the repo owner's name, set the repository variable
+`PULUMI_ORG`.
+
+### What onboarding does
+
+App Platform apps are not VPC members, so each app must be registered by UUID
+as a trusted source on the shared clusters, and its DB user must be granted
+schema privileges (PG15+). App tokens can't do either, by design. The
+[`Onboard app`](.github/workflows/onboard-app.yml) workflow runs
+`scripts/onboard-app.sh --ci`, which:
+
+1. resolves the app's UUID and adds it to `trusted_app_ids`,
+2. commits that to `main`, **then** runs `pulumi up` to reconcile the firewalls
+   (so `main` never lags production),
+3. grants the app's DB user `CREATE` on schema `public`, connecting as
+   `doadmin` through a temporary firewall rule for the runner's IP, which it
+   removes on exit.
+
+`new-app.yml` calls it for you. Run it by hand
+(`gh workflow run onboard-app.yml -f name=<app>`) for an app deployed some other
+way; it is idempotent. `pulumi-up`, onboarding and offboarding share one
+concurrency group, so only one of them writes to the prod stack at a time.
+
+Apps come up before onboarding with `/api/health` reporting
+`"database": "waiting"` and connect by themselves within about a minute of it.
+
+<details>
+<summary>Running onboarding from a laptop (fallback)</summary>
 
 ```bash
 export PATH="/opt/homebrew/opt/libpq/bin:$PATH"   # psql, if installed via Homebrew libpq
 export DIGITALOCEAN_TOKEN="$(cat ~/.config/platform/do-admin.token)"
-pulumi preview --stack prod --refresh   # optional: confirm no drift first
 ./scripts/onboard-app.sh <app-name>
 ```
 
-The script (idempotent) resolves the app's UUID, adds it to `trusted_app_ids`,
-runs `pulumi up` to reconcile the firewalls, then grants the app's DB user
-`CREATE` on schema `public`. Re-running it is safe.
+Without `--ci` the script applies the change first and then prints the commit
+commands. **Merge that `trusted_app_ids` change immediately**: otherwise the
+next CI `pulumi up` from `main` drops the app from the firewalls. Needs
+`pulumi login`, `psql` and the admin DO token.
 
-This is the **one sanctioned exception** to "changes reach prod only via `main`"
-(see [CI/CD](#cicd)): the script edits `Pulumi.prod.yaml` and applies it directly.
-To keep `main` in sync with production, it requires a clean `Pulumi.prod.yaml` to
-start and, on a config change, prints the exact commit commands to run
-afterwards. **Merge that `trusted_app_ids` change immediately** — otherwise the
-next CI `pulumi up` from `main` will drop the new app from the firewalls and
-lock it out. If direct pushes to `main` are blocked, create a short-lived branch,
-open a PR, wait for preview checks, and merge it right away.
+</details>
 
-Prerequisites: `pulumi login`, `psql` installed, and a write-scope DO token.
-
-**What the app-owner sees.** Apps generated from `platform-app-template` after
-its PR #9 come up on their first `pulumi up` with `/api/health` reporting
-`"database": "waiting"`, and connect by themselves within about a minute of
-onboarding, so no redeploy is needed. Older apps crash on startup until
-onboarded and then need an explicit redeploy:
-`doctl apps create-deployment <app-uuid>` (or a push to their `main`). A plain
-`pulumi up` does **not** redeploy them, because nothing in the spec changed.
-
-> **Harmless drift you'll see on refresh.** `onboard-app.sh` re-PUTs the whole
-> firewall rule list for its temporary admin IP, so the rules get new `uuid`s
-> and `createdAt`. `pulumi preview --refresh` shows that as output-only changes
+> **Harmless drift you'll see on refresh.** Onboarding re-PUTs the whole
+> firewall rule list for its temporary IP, so the rules get new `uuid`s and
+> `createdAt`. `pulumi preview --refresh` shows that as output-only changes
 > while planning `0 to update`.
 
-## Offboarding an app (admin)
-
-The `app-deployer` token can't delete an app's database, user or pool: DELETEs
-return **403**, since it has no `database:delete` scope. Run the app's destroy with
-the admin token, from the app repo:
+## Destroying an app
 
 ```bash
-cd <app-repo>/infra
-DIGITALOCEAN_TOKEN="$(cat ~/.config/platform/do-admin.token)" pulumi destroy
-pulumi stack rm prod
+gh workflow run destroy-app.yml -f name=my-experiment -f confirm=my-experiment
+# add -f delete_repo=true to delete the GitHub repo as well
 ```
 
-Then, **after** the destroy, open a PR here that removes the app's UUID from
-`trusted_app_ids`. CI's `pulumi up` on merge drops it from both firewalls.
-(Note: `pulumi preview --destroy` doesn't exist. Use `pulumi destroy --preview-only`.
-It makes no API calls, so it can't tell you whether a token is allowed to delete.)
+[`Destroy app`](.github/workflows/destroy-app.yml) destroys the app's stack with
+the admin token (the app-deployer token gets **403** on database deletes),
+removes the stack, then removes the app's UUID from `trusted_app_ids` and
+reconciles the firewalls. The repo is kept unless you ask for it to go. An app
+on the shared SaaS defaults leaves nothing else to clean up.
+
+By hand, the same thing is: `pulumi destroy` and `pulumi stack rm prod` in the
+app's `infra/` with the admin token, then `./scripts/offboard-app.sh <app-uuid>`
+here.
+
+## Canary
+
+[`Canary`](.github/workflows/canary.yml) creates `canary-<n>`, verifies it and
+destroys it, repo included. Run it after changing anything in the new-app path.
+Once it has passed a few times, give it the weekly schedule in its header.
 
 ---
 
@@ -211,7 +298,7 @@ Keep the full-access token for `onboard-app.sh` and offboarding only.
 > **Re-verified (2026-10, `hello-verify`)** on a fresh app with the same token:
 > create, deploy, refresh, CI `pulumi up` and a no-change second run all
 > succeed. DELETE on the app's db, user and pool returns **403**, so teardown
-> needs the admin token (see "Offboarding an app").
+> needs the admin token (see "Destroying an app").
 
 ---
 
@@ -246,8 +333,6 @@ do_region = platform.get_output("do_region")
 | `postgres_host_public` | Public hostname — **use this from App Platform apps** |
 | `postgres_port` | Port (usually 25060) |
 | `postgres_admin_user` | Admin username |
-| `postgres_connection_pool_host` | PgBouncer private hostname — **VPC only** |
-| `postgres_connection_pool_host_public` | PgBouncer public hostname — **use this from App Platform apps** |
 | `redis_host` | Valkey private hostname — **VPC only** |
 | `redis_host_public` | Valkey public hostname — **use this from App Platform apps** |
 | `redis_port` | Valkey port |
@@ -257,6 +342,19 @@ do_region = platform.get_output("do_region")
 | `vpc_id` | VPC ID for app resource placement |
 | `do_region` | DigitalOcean region (`nyc3`) |
 | `dns_zone` | Root domain (null — not yet configured) |
+| `default_clerk_publishable_key` | Shared `experiments` Clerk Development app, publishable key |
+| `default_clerk_secret_key` | Same Clerk app, secret key **(secret, shared)** |
+| `default_flagsmith_api_key` | Shared Flagsmith server-side environment key **(secret, shared)** |
+| `default_sentry_dsn` | Shared `experiments` Sentry project DSN **(secret, shared)** |
+| `default_honeycomb_api_key` | Shared Honeycomb ingest key **(secret, shared)** |
+
+> **`default_*` outputs** exist only once their config is set (see
+> [Shared SaaS defaults](#shared-saas-defaults)). Apps use them unless they set
+> their own value, so a new app needs no SaaS setup.
+
+> **No cluster-level connection pool.** Each app creates its own PgBouncer pool
+> (DO pools are per-database). The `postgres_connection_pool_host*` outputs were
+> removed along with the unused `platform-pool`.
 
 > **`postgres_admin_password` is intentionally not exported.** App-owners have Read on this stack via StackReference; no admin secret may be exported. The admin onboarding script reads `doadmin` credentials directly from the DO API in `onboard-app.sh`.
 
@@ -288,17 +386,18 @@ pulumi up --stack prod
 |---|---|---|
 | Pull request to `main` | `pulumi-preview.yml` | Lint + type-check + `pulumi preview`, posts output as PR comment |
 | Push to `main` | `pulumi-up.yml` | Lint + type-check + `pulumi up --yes` |
+| Manual | `new-app.yml`, `destroy-app.yml` | Create or tear down an app end to end |
+| Manual / called | `onboard-app.yml`, `offboard-app.yml` | Trust or untrust an app on the shared clusters |
+| Manual | `canary.yml` | Create, verify and destroy a throwaway app |
+| Weekly | `token-health.yml` | Check every platform credential still works |
 
-Merging to `main` is the normal way to apply changes to production. The one
-exception is admin app onboarding (`scripts/onboard-app.sh`), which applies the
-`trusted_app_ids` config change directly; the admin must then merge that change
-back to `main` so future CI runs do not remove the trusted source (see
-[Onboarding a new app](#onboarding-a-new-app-admin)).
+Merging to `main` is the normal way to apply changes to production. Onboarding
+and offboarding also write to prod, but they commit their `trusted_app_ids`
+change to `main` first, so `main` always describes production.
 
-**Required GitHub Actions Secrets:**
+Secrets: see [Secrets for the app workflows](#secrets-for-the-app-workflows).
 
-| Secret | Description |
-|---|---|
+---|---|
 | `PULUMI_ACCESS_TOKEN` | Pulumi Cloud access token |
 | `DIGITALOCEAN_TOKEN` | DigitalOcean API token |
 
